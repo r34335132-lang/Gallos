@@ -26,7 +26,7 @@ import { KeyboardAwareScrollViewCompat } from "@/components/KeyboardAwareScrollV
 import { useAuth } from "@/context/AuthContext";
 import { useColors } from "@/hooks/useColors";
 import { STAFF_ROLES, type UserRole } from "@/lib/appData";
-import { isHeicUrl } from "@/lib/heic";
+import { canDisplayRemoteImage, isHeicUrl } from "@/lib/heic";
 import { reuploadHeicAsJpeg, runWithConcurrency, uploadMedia } from "@/lib/mediaUpload";
 import { DEFAULT_SITE_SETTINGS } from "@/lib/publicContent";
 import { supabase, supabaseAnonKey, supabaseUrl } from "@/lib/supabase";
@@ -95,7 +95,7 @@ function groupAdminAlbums(rows: any[]): AdminAlbum[] {
   }
   return Array.from(grouped.entries()).map(([key, albumRows]) => {
     const photos = albumRows.filter((row) => rowMediaType(row) === "imagen");
-    const coverRow = photos.find((row) => !isHeicUrl(rowMediaUrl(row))) || photos[0];
+    const coverRow = photos.find((row) => canDisplayRemoteImage(rowMediaUrl(row))) || photos[0];
     return {
       key,
       title: key,
@@ -344,33 +344,39 @@ export default function AdminScreen() {
 
   const handleConvertHeic = async () => {
     if (!canPublishContent) return Alert.alert("Sin permisos", "Tu rol no puede modificar la galería.");
+    if (Platform.OS !== "web") {
+      return Alert.alert("Solo en la web", "La conversión HEIC a JPG se hace desde el admin en el navegador.");
+    }
     const pending = heicMedia;
     if (pending.length === 0) return;
 
     setUploading(true);
     let done = 0;
     let failed = 0;
+    let firstError = "";
     const converted = new Map<string, string>();
     setUploadProgress({ done, total: pending.length, failed, label: "Convirtiendo" });
 
-    await runWithConcurrency(pending, 2, async (item) => {
+    // De una en una: la conversión HEIC usa mucha memoria y en paralelo se cae.
+    for (const item of pending) {
       try {
         const newUrl = await reuploadHeicAsJpeg(item.url);
         const { data, error } = await supabase
           .from("gallery_photos")
-          .update({ media_url: newUrl, image_url: newUrl })
+          .update({ media_url: newUrl, image_url: newUrl, type: "imagen" })
           .eq("id", item.id)
           .select("id");
         if (error) throw error;
-        if (!data?.length) throw new Error("Sin permiso para editar la galería.");
+        if (!data?.length) throw new Error("Sin permiso para editar la galería. Aplica 202611280001_storage_and_admin_publish.sql.");
         converted.set(item.id, newUrl);
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error convirtiendo foto HEIC:", error);
         failed++;
+        if (!firstError) firstError = error?.message || "Error desconocido al convertir.";
       }
       done++;
       setUploadProgress({ done, total: pending.length, failed, label: "Convirtiendo" });
-    });
+    }
 
     setExistingMedia((prev) => prev.map((item) => (converted.has(item.id) ? { ...item, url: converted.get(item.id)! } : item)));
     await loadGalleryRows();
@@ -378,11 +384,11 @@ export default function AdminScreen() {
     setUploadProgress(null);
 
     if (failed === 0) {
-      Alert.alert("Listo", `Se convirtieron ${converted.size} foto(s) a JPG. Ya se ven en cualquier celular o navegador.`);
+      Alert.alert("Listo", `Se convirtieron ${converted.size} foto(s) a JPG. Ya se ven en la app, en Chrome y en Android.`);
     } else {
       Alert.alert(
         "Conversión incompleta",
-        `Se convirtieron ${converted.size} y fallaron ${failed}. Vuelve a intentarlo; si sigue fallando, aplica la migración 202611110001_admin_gallery_attendance.sql.`
+        `Se convirtieron ${converted.size} y fallaron ${failed}.\n\nDetalle: ${firstError}`
       );
     }
   };
@@ -423,18 +429,21 @@ export default function AdminScreen() {
       video_url: newsVideoUrl.trim() || null,
     };
 
-    let error;
+    let error: any = null;
     if (editingNewsId) {
       const { data, error: updateError } = await supabase.from("news").update(payload).eq("id", editingNewsId).select("id");
-      error = updateError || (data?.length === 0 ? { message: "Tu usuario no tiene permiso para editar noticias. Aplica la migración 202611110001_admin_gallery_attendance.sql." } : null);
+      error = updateError || (data?.length === 0 ? { message: "Tu usuario no tiene permiso para editar noticias. Aplica la migración 202611280001_storage_and_admin_publish.sql." } : null);
     } else {
-      const { error: insertError } = await supabase.from("news").insert({ ...payload, author: "Administración Gallos" });
-      error = insertError;
+      const { data, error: insertError } = await supabase
+        .from("news")
+        .insert({ ...payload, author: "Administración Gallos" })
+        .select("id");
+      error = insertError || (data?.length ? null : { message: "Tu usuario no tiene permiso para publicar noticias. Aplica la migración 202611280001_storage_and_admin_publish.sql." });
     }
 
     setUploading(false);
     if (!error) {
-      Alert.alert("Éxito", editingNewsId ? "Noticia actualizada." : "Noticia publicada.");
+      Alert.alert("Éxito", editingNewsId ? "Noticia actualizada. Ya se verá en la web y en la app." : "Noticia publicada. Ya se verá en la web y en la app.");
       resetNewsForm();
       loadAdminContent();
     } else {
@@ -494,26 +503,34 @@ export default function AdminScreen() {
       }
 
       const insertRow = async (mediaUrl: string, mediaType: "imagen" | "video") => {
-        const { error } = await supabase.from("gallery_photos").insert({
-          title,
-          description,
-          type: mediaType,
-          media_url: mediaUrl,
-          video_url: mediaType === "video" ? mediaUrl : null,
-          image_url: mediaUrl,
-          event_name: title,
-        });
+        const { data, error } = await supabase
+          .from("gallery_photos")
+          .insert({
+            title,
+            description,
+            type: mediaType,
+            media_url: mediaUrl,
+            video_url: mediaType === "video" ? mediaUrl : null,
+            image_url: mediaUrl,
+            event_name: title,
+          })
+          .select("id");
         if (error) throw error;
+        if (!data?.length) throw new Error(permissionError);
       };
 
       await runWithConcurrency(drafts, UPLOAD_CONCURRENCY, async (draft) => {
         try {
           const mediaUrl = await uploadMedia(draft);
           await insertRow(mediaUrl, draft.type);
-        } catch (error) {
+        } catch (error: any) {
           console.error("Error subiendo archivo de galería:", error);
           failedDrafts.push(draft);
           failed++;
+          if (failed === 1 && error?.message) {
+            // Primer error visible: ayuda a diagnosticar permisos/storage.
+            console.warn("Detalle primer fallo de galería:", error.message);
+          }
         }
         done++;
         setUploadProgress({ done, total, failed });
@@ -544,7 +561,7 @@ export default function AdminScreen() {
       setGalleryMediaItems(failedDrafts);
       Alert.alert(
         "Algunos archivos no se subieron",
-        `Se subieron ${uploaded} de ${total}. Los ${failed} que fallaron siguen en la lista: revisa tu conexión y toca "Guardar álbum" para reintentar.`
+        `Se subieron ${uploaded} de ${total}. Los ${failed} que fallaron siguen en la lista. Si el error es de permisos, aplica 202611280001_storage_and_admin_publish.sql. Luego toca "Guardar álbum" para reintentar.`
       );
     } catch (error: any) {
       console.error("Error al guardar álbum:", error);
@@ -626,18 +643,21 @@ export default function AdminScreen() {
       promo_image_url: promoUrl,
     };
 
-    let error;
+    const sponsorPermissionError =
+      "Tu usuario no tiene permiso para guardar patrocinadores. Aplica la migración 202611280001_storage_and_admin_publish.sql.";
+
+    let error: any = null;
     if (editingSponsorId) {
-      const { error: err } = await supabase.from("sponsors").update(payload).eq("id", editingSponsorId);
-      error = err;
+      const { data, error: err } = await supabase.from("sponsors").update(payload).eq("id", editingSponsorId).select("id");
+      error = err || (data?.length ? null : { message: sponsorPermissionError });
     } else {
-      const { error: err } = await supabase.from("sponsors").insert(payload);
-      error = err;
+      const { data, error: err } = await supabase.from("sponsors").insert({ ...payload, status: "activo" }).select("id");
+      error = err || (data?.length ? null : { message: sponsorPermissionError });
     }
 
     setUploading(false);
     if (!error) {
-      Alert.alert("Éxito", editingSponsorId ? "Patrocinador actualizado." : "Patrocinador registrado.");
+      Alert.alert("Éxito", editingSponsorId ? "Patrocinador actualizado. Ya se verá en la web y en la app." : "Patrocinador registrado. Ya se verá en la web y en la app.");
       setSponsorName(""); setSponsorDesc(""); setSponsorContact(""); setSponsorLogo(null); setSponsorWebsite(""); setSponsorPromoImage(null); setEditingSponsorId(null);
       loadAdminContent();
     } else {
@@ -908,7 +928,7 @@ export default function AdminScreen() {
               <View style={{ flex: 1 }}>
                 <Text style={[styles.sectionTitle, { color: colors.foreground }]}>Álbumes de la galería</Text>
                 <Text style={[styles.helperText, { color: colors.mutedForeground }]}>
-                  Cada álbum aparece como una tarjeta en la galería pública. Toca "Editar" para cambiar el nombre, agregar más fotos o quitar algunas.
+                  Lo que subes aquí se publica al instante en la web y en la app (misma base de datos). Toca "Editar" para agregar fotos o convertir HEIC a JPG.
                 </Text>
               </View>
               <Pressable style={[styles.smallBtn, { backgroundColor: colors.primary }]} onPress={startNewAlbum}>
@@ -917,13 +937,22 @@ export default function AdminScreen() {
               </Pressable>
             </View>
 
+            {Platform.OS === "web" && adminAlbums.some((album) => album.heicCount > 0) && (
+              <View style={styles.heicBox}>
+                <Text style={styles.heicTitle}>Hay fotos de iPhone (HEIC) que no se ven en la app</Text>
+                <Text style={styles.heicText}>
+                  Entra a cada álbum marcado en amarillo, toca "Convertir a JPG" y listo. Las fotos nuevas ya se convierten solas al subirlas desde la web.
+                </Text>
+              </View>
+            )}
+
             {adminAlbums.length === 0 && (
               <Text style={[styles.helperText, { color: colors.mutedForeground }]}>Aún no hay álbumes. Crea el primero con "Nuevo álbum".</Text>
             )}
 
             {adminAlbums.map((album) => (
               <View key={album.key} style={[styles.albumCard, { borderColor: colors.border, backgroundColor: colors.card }]}>
-                {album.coverUrl && !(Platform.OS === "web" && isHeicUrl(album.coverUrl)) ? (
+                {album.coverUrl && canDisplayRemoteImage(album.coverUrl) ? (
                   <Image source={{ uri: album.coverUrl }} style={styles.albumCover} />
                 ) : (
                   <View style={[styles.albumCover, { alignItems: "center", justifyContent: "center", backgroundColor: colors.primary + "15" }]}>
@@ -936,7 +965,9 @@ export default function AdminScreen() {
                     {album.photoCount} foto(s){album.videoCount ? ` · ${album.videoCount} video(s)` : ""}
                   </Text>
                   {album.heicCount > 0 && Platform.OS === "web" && (
-                    <Text style={[styles.listDate, { color: "#B45309" }]}>{album.heicCount} foto(s) HEIC no se ven en Android/Chrome: entra a Editar para convertirlas.</Text>
+                    <Text style={[styles.listDate, { color: "#B45309" }]}>
+                      {album.heicCount} foto(s) HEIC no se ven en la app ni en Android: entra a Editar → Convertir a JPG.
+                    </Text>
                   )}
                   <View style={styles.albumActions}>
                     <Pressable style={[styles.albumActionBtn, { backgroundColor: colors.primary }]} onPress={() => openAlbumForEdit(album)}>

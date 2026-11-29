@@ -1,6 +1,5 @@
-import { Platform } from "react-native";
 import type { GalleryItem } from "@/lib/appData";
-import { isHeicUrl } from "@/lib/heic";
+import { canDisplayRemoteImage, firstDisplayableImageUri } from "@/lib/heic";
 
 export type GalleryAlbum = {
   id: string;
@@ -30,7 +29,7 @@ export function groupGalleryAlbums(items: GalleryItem[]): GalleryAlbum[] {
 
   return Array.from(grouped.entries()).map(([key, group]) => {
     const cover =
-      group.find((item) => item.type === "imagen" && !isHeicUrl(item.thumbnailUrl || item.mediaUrl)) ||
+      group.find((item) => item.type === "imagen" && canDisplayRemoteImage(item.thumbnailUrl || item.mediaUrl)) ||
       group.find((item) => item.type === "imagen") ||
       group[0];
     const photoCount = group.filter((item) => item.type === "imagen").length;
@@ -49,9 +48,10 @@ export function groupGalleryAlbums(items: GalleryItem[]): GalleryAlbum[] {
 
 export function albumCoverUri(album: Pick<GalleryAlbum, "cover">) {
   const { cover } = album;
-  const uri = cover.thumbnailUrl || (cover.type === "imagen" ? cover.mediaUrl : null);
-  if (!uri || (Platform.OS === "web" && isHeicUrl(uri))) return null;
-  return uri;
+  return firstDisplayableImageUri(
+    cover.thumbnailUrl,
+    cover.type === "imagen" ? cover.mediaUrl : null
+  );
 }
 
 export function albumCountLabel(album: Pick<GalleryAlbum, "photoCount" | "videoCount">) {

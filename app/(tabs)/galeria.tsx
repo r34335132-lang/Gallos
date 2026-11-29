@@ -25,7 +25,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useColors } from "@/hooks/useColors";
 import { mapGalleryItem, type GalleryItem } from "@/lib/appData";
 import { GALLERY_COLUMNS, albumCountLabel, groupGalleryAlbums, type GalleryAlbum as GalleryEvent } from "@/lib/galleryAlbums";
-import { isHeicUrl } from "@/lib/heic";
+import { canDisplayRemoteImage, firstDisplayableImageUri, isHeicUrl } from "@/lib/heic";
 import { goBack } from "@/lib/navigation";
 import { supabase } from "@/lib/supabase";
 
@@ -75,13 +75,14 @@ function VideoBackdrop({ uri, style }: { uri: string; style: StyleProp<ViewStyle
 }
 
 function MediaBackdrop({ item, style }: { item: GalleryItem; style: StyleProp<ImageStyle> }) {
-  if (item.thumbnailUrl && !(Platform.OS === "web" && isHeicUrl(item.thumbnailUrl))) {
-    return <Image source={{ uri: item.thumbnailUrl }} style={style} resizeMode="cover" />;
+  const imageUri = firstDisplayableImageUri(item.thumbnailUrl, item.type === "imagen" ? item.mediaUrl : null);
+  if (imageUri) return <Image source={{ uri: imageUri }} style={style} resizeMode="cover" />;
+  if (item.type === "video" && isDirectVideoUrl(item.mediaUrl)) {
+    return <VideoBackdrop uri={item.mediaUrl} style={style as StyleProp<ViewStyle>} />;
   }
-  if (item.type === "video" && isDirectVideoUrl(item.mediaUrl)) return <VideoBackdrop uri={item.mediaUrl} style={style as StyleProp<ViewStyle>} />;
   return (
     <View style={[style, wc.videoFallback]}>
-      <Feather name={item.type === "video" ? "play-circle" : "image"} size={42} color="#fff" />
+      <Feather name={item.type === "video" ? "play-circle" : isHeicUrl(item.mediaUrl) ? "smartphone" : "image"} size={42} color="#fff" />
     </View>
   );
 }
@@ -150,8 +151,17 @@ function MediaViewer({ item, onClose }: { item: GalleryItem; onClose: () => void
                 </View>
               </Pressable>
             )
-          ) : (
+          ) : canDisplayRemoteImage(item.mediaUrl) ? (
             <Image source={{ uri: item.mediaUrl }} style={vs.img} resizeMode="contain" />
+          ) : (
+            <View style={vs.videoPanel}>
+              <Feather name="smartphone" size={42} color="#fff" />
+              <Text style={vs.videoText}>
+                {isHeicUrl(item.mediaUrl)
+                  ? "Esta foto está en formato iPhone (HEIC). En el admin web usa \"Convertir a JPG\" para que se vea en la app y en cualquier celular."
+                  : "No se pudo mostrar esta imagen."}
+              </Text>
+            </View>
           )}
         </View>
 

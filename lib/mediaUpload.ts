@@ -1,5 +1,5 @@
 import { Platform } from "react-native";
-import { convertHeicToJpeg } from "@/lib/heic";
+import { convertHeicToJpeg, isHeicUrl } from "@/lib/heic";
 import { supabase } from "@/lib/supabase";
 
 const BUCKET = "img";
@@ -30,11 +30,20 @@ function randomPath(folder: string, ext: string) {
   return `${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 9)}.${ext}`;
 }
 
+function storageErrorMessage(error: { message?: string } | null | undefined) {
+  const msg = error?.message || "Error de Storage";
+  if (/row-level security|policy|not allowed|unauthorized|403/i.test(msg)) {
+    return "Sin permiso para subir archivos. Aplica la migración 202611280001_storage_and_admin_publish.sql y usa una cuenta admin/comunicación.";
+  }
+  return `No se pudo subir el archivo: ${msg}`;
+}
+
 // Las fotos de celular pesan 3-10 MB; reducirlas a 1920 px deja ~300-600 KB y
 // permite subir albumes grandes sin que el navegador se quede colgado.
 async function compressImageForWeb(blob: Blob): Promise<Blob | null> {
   if (typeof document === "undefined" || typeof createImageBitmap === "undefined") return null;
   if (blob.type === "image/gif" || blob.type === "image/svg+xml") return null;
+  if (/image\/hei[cf]/i.test(blob.type)) return null;
   try {
     const bitmap = await createImageBitmap(blob);
     const scale = Math.min(1, MAX_IMAGE_DIMENSION / Math.max(bitmap.width, bitmap.height));
@@ -57,7 +66,20 @@ async function compressImageForWeb(blob: Blob): Promise<Blob | null> {
   }
 }
 
-export async function uploadMedia(media: UploadableMedia, options: { folder?: string; compress?: boolean } = {}): Promise<string> {
+async function uploadBlobToStorage(body: Blob, path: string, contentType: string) {
+  const { error } = await supabase.storage.from(BUCKET).upload(path, body, {
+    contentType,
+    cacheControl: "31536000",
+    upsert: false,
+  });
+  if (error) throw new Error(storageErrorMessage(error));
+  return supabase.storage.from(BUCKET).getPublicUrl(path).data.publicUrl;
+}
+
+export async function uploadMedia(
+  media: UploadableMedia,
+  options: { folder?: string; compress?: boolean; alreadyConverted?: boolean } = {}
+): Promise<string> {
   const folder = options.folder || "uploads";
   const isVideo = media.type === "video";
 
@@ -66,8 +88,11 @@ export async function uploadMedia(media: UploadableMedia, options: { folder?: st
     let ext = extensionFrom(media.name, body.type || media.mimeType, isVideo);
     let contentType = body.type || media.mimeType || mimeFrom(ext, isVideo);
 
-    if (!isVideo) {
-      const jpeg = await convertHeicToJpeg(body, media.name).catch(() => null);
+    if (!isVideo && !options.alreadyConverted) {
+      const jpeg = await convertHeicToJpeg(body, media.name).catch((error) => {
+        if (isHeicUrl(media.name) || /image\/hei[cf]/i.test(body.type)) throw error;
+        return null;
+      });
       if (jpeg) {
         body = jpeg;
         ext = "jpg";
@@ -75,7 +100,7 @@ export async function uploadMedia(media: UploadableMedia, options: { folder?: st
       }
     }
 
-    if (!isVideo && options.compress !== false) {
+    if (!isVideo && options.compress !== false && !/image\/hei[cf]/i.test(contentType)) {
       const compressed = await compressImageForWeb(body);
       if (compressed) {
         body = compressed;
@@ -84,27 +109,59 @@ export async function uploadMedia(media: UploadableMedia, options: { folder?: st
       }
     }
 
-    const path = randomPath(folder, ext);
-    const { error } = await supabase.storage.from(BUCKET).upload(path, body, { contentType, cacheControl: "31536000" });
-    if (error) throw error;
-    return supabase.storage.from(BUCKET).getPublicUrl(path).data.publicUrl;
+    if (/image\/hei[cf]/i.test(contentType) || ext === "heic" || ext === "heif") {
+      throw new Error("La foto sigue en HEIC. No se pudo convertir a JPG en este navegador.");
+    }
+
+    return uploadBlobToStorage(body, randomPath(folder, ext), contentType);
   }
 
   const ext = extensionFrom(media.name || media.uri.split("?")[0].split("/").pop(), media.mimeType, isVideo);
   const path = randomPath(folder, ext);
   const formData = new FormData();
-  formData.append("file", { uri: media.uri, name: path.split("/").pop(), type: media.mimeType || mimeFrom(ext, isVideo) } as any);
+  formData.append("file", {
+    uri: media.uri,
+    name: path.split("/").pop(),
+    type: media.mimeType || mimeFrom(ext, isVideo),
+  } as any);
   const { error } = await supabase.storage.from(BUCKET).upload(path, formData);
-  if (error) throw error;
+  if (error) throw new Error(storageErrorMessage(error));
   return supabase.storage.from(BUCKET).getPublicUrl(path).data.publicUrl;
 }
 
 export async function reuploadHeicAsJpeg(url: string, folder = "uploads"): Promise<string> {
-  const blob = await (await fetch(url)).blob();
+  if (Platform.OS !== "web") {
+    throw new Error("La conversión HEIC a JPG solo funciona desde el admin web.");
+  }
+
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(`No se pudo descargar la foto HEIC (${response.status}).`);
+  }
+
+  const raw = await response.blob();
   const name = url.split("?")[0].split("/").pop() || "foto.heic";
-  const jpeg = await convertHeicToJpeg(blob, name);
-  if (!jpeg) throw new Error("No se pudo convertir la foto HEIC.");
-  return uploadMedia({ uri: url, file: jpeg, name: name.replace(/\.(heic|heif)$/i, ".jpg"), mimeType: "image/jpeg", type: "imagen" }, { folder });
+  const blob = raw.type ? raw : new Blob([raw], { type: "image/heic" });
+
+  let jpeg: Blob | null = null;
+  try {
+    jpeg = await convertHeicToJpeg(blob, name);
+  } catch (error: any) {
+    throw new Error(error?.message || "Falló la librería de conversión HEIC.");
+  }
+  if (!jpeg) throw new Error("No se pudo convertir la foto HEIC a JPG.");
+
+  // Evita volver a detectar/convertir: ya es JPEG.
+  return uploadMedia(
+    {
+      uri: URL.createObjectURL(jpeg),
+      file: jpeg,
+      name: name.replace(/\.(heic|heif)$/i, ".jpg"),
+      mimeType: "image/jpeg",
+      type: "imagen",
+    },
+    { folder, alreadyConverted: true, compress: true }
+  );
 }
 
 export async function runWithConcurrency<T>(items: T[], limit: number, worker: (item: T, index: number) => Promise<void>) {

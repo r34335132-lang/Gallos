@@ -73,7 +73,6 @@ const SPONSOR_LEVELS = ["Oro", "Plata", "Bronce", "Benefactor principal", "Apoyo
 const MAX_GALLERY_VIDEO_SIZE_MB = 50;
 const MAX_GALLERY_VIDEO_SIZE_BYTES = MAX_GALLERY_VIDEO_SIZE_MB * 1024 * 1024;
 const MAX_PREVIEW_THUMBS = 24;
-const UPLOAD_CONCURRENCY = 3;
 const GALLERY_ADMIN_COLUMNS = "id, title, description, type, media_url, image_url, video_url, event_name, upload_date";
 
 type GalleryMediaDraft = { uri: string; type: "imagen" | "video"; name?: string; mimeType?: string; size?: number; file?: File };
@@ -238,9 +237,13 @@ export default function AdminScreen() {
     
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: isGallery ? ["images", "videos"] : ["images"],
-      allowsEditing: !isGallery, 
-      allowsMultipleSelection: isGallery, 
-      quality: 0.8,
+      allowsEditing: false,
+      allowsMultipleSelection: isGallery,
+      // quality < 1 hace que el navegador recomprima antes de devolver el archivo
+      // y con fotos de iPhone se queda cargando para siempre.
+      quality: 1,
+      base64: false,
+      exif: false,
       videoQuality: ImagePicker.UIImagePickerControllerQualityType.Medium,
       videoExportPreset: ImagePicker.VideoExportPreset.MediumQuality,
     });
@@ -477,13 +480,14 @@ export default function AdminScreen() {
       return Alert.alert("Video demasiado pesado", `Un video seleccionado pesa más de ${MAX_GALLERY_VIDEO_SIZE_MB} MB. Para videos pesados usa YouTube o un link externo.`);
     }
 
-    const permissionError = "Tu usuario no tiene permiso para modificar la galería. Aplica la migración 202611110001_admin_gallery_attendance.sql.";
+    const permissionError = "Tu usuario no tiene permiso para modificar la galería. Aplica la migración 202611280001_storage_and_admin_publish.sql.";
     setUploading(true);
     const total = drafts.length + videoUrls.length;
     let done = 0;
     let failed = 0;
+    let firstError = "";
     const failedDrafts: GalleryMediaDraft[] = [];
-    if (total > 0) setUploadProgress({ done, total, failed });
+    if (total > 0) setUploadProgress({ done, total, failed, label: "Preparando" });
 
     try {
       if (removed.length > 0) {
@@ -519,7 +523,14 @@ export default function AdminScreen() {
         if (!data?.length) throw new Error(permissionError);
       };
 
-      await runWithConcurrency(drafts, UPLOAD_CONCURRENCY, async (draft) => {
+      // De una en una: si se suben varias HEIC a la vez el navegador se congela y parece que "sigue cargando".
+      await runWithConcurrency(drafts, 1, async (draft) => {
+        setUploadProgress({
+          done,
+          total,
+          failed,
+          label: draft.type === "video" ? "Subiendo video" : "Subiendo foto",
+        });
         try {
           const mediaUrl = await uploadMedia(draft);
           await insertRow(mediaUrl, draft.type);
@@ -527,13 +538,10 @@ export default function AdminScreen() {
           console.error("Error subiendo archivo de galería:", error);
           failedDrafts.push(draft);
           failed++;
-          if (failed === 1 && error?.message) {
-            // Primer error visible: ayuda a diagnosticar permisos/storage.
-            console.warn("Detalle primer fallo de galería:", error.message);
-          }
+          if (!firstError) firstError = error?.message || "Error desconocido al subir.";
         }
         done++;
-        setUploadProgress({ done, total, failed });
+        setUploadProgress({ done, total, failed, label: "Subiendo foto" });
       });
 
       for (const url of videoUrls) {
@@ -561,7 +569,7 @@ export default function AdminScreen() {
       setGalleryMediaItems(failedDrafts);
       Alert.alert(
         "Algunos archivos no se subieron",
-        `Se subieron ${uploaded} de ${total}. Los ${failed} que fallaron siguen en la lista. Si el error es de permisos, aplica 202611280001_storage_and_admin_publish.sql. Luego toca "Guardar álbum" para reintentar.`
+        `Se subieron ${uploaded} de ${total}. Los ${failed} que fallaron siguen en la lista.\n\n${firstError || "Si el error es de permisos, aplica 202611280001_storage_and_admin_publish.sql."}`
       );
     } catch (error: any) {
       console.error("Error al guardar álbum:", error);
@@ -1055,7 +1063,7 @@ export default function AdminScreen() {
                 {editingAlbumKey ? "Fotos y videos nuevos" : "Fotos y videos"} ({galleryMediaItems.length})
               </Text>
               <Text style={[styles.helperText, { color: colors.mutedForeground }]}>
-                Puedes seleccionar muchas a la vez. Las fotos se reducen automáticamente para que suban rápido, y después siempre puedes volver a este álbum para agregar más.
+                Elige las fotos y espera a que aparezcan aquí antes de guardar. Se suben de una en una. Si alguna es de iPhone (HEIC), la primera puede tardar unos segundos mientras se convierte a JPG.
               </Text>
 
               {galleryMediaItems.length > 0 && (

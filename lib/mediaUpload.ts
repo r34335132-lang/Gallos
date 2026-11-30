@@ -30,6 +30,22 @@ function randomPath(folder: string, ext: string) {
   return `${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 9)}.${ext}`;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string) {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
 function storageErrorMessage(error: { message?: string } | null | undefined) {
   const msg = error?.message || "Error de Storage";
   if (/row-level security|policy|not allowed|unauthorized|403/i.test(msg)) {
@@ -84,7 +100,9 @@ export async function uploadMedia(
   const isVideo = media.type === "video";
 
   if (Platform.OS === "web") {
-    let body: Blob = media.file || (await (await fetch(media.uri)).blob());
+    let body: Blob =
+      media.file ||
+      (await withTimeout(fetch(media.uri).then((response) => response.blob()), 20000, "No se pudo leer la foto seleccionada."));
     let ext = extensionFrom(media.name, body.type || media.mimeType, isVideo);
     let contentType = body.type || media.mimeType || mimeFrom(ext, isVideo);
 
@@ -113,7 +131,11 @@ export async function uploadMedia(
       throw new Error("La foto sigue en HEIC. No se pudo convertir a JPG en este navegador.");
     }
 
-    return uploadBlobToStorage(body, randomPath(folder, ext), contentType);
+    return withTimeout(
+      uploadBlobToStorage(body, randomPath(folder, ext), contentType),
+      isVideo ? 120000 : 45000,
+      "La subida tardó demasiado. Revisa tu conexión o sube menos fotos a la vez."
+    );
   }
 
   const ext = extensionFrom(media.name || media.uri.split("?")[0].split("/").pop(), media.mimeType, isVideo);
